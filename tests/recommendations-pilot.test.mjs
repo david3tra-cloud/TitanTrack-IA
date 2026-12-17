@@ -35,8 +35,10 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
     return new Response(
       JSON.stringify(
         responseStatus === 200
-          ? [{ title: 'Consejo ficticio', description: 'Contenido de prueba', category: 'strength' }]
-          : { error: 'internal provider details must not be surfaced' }
+          ? { data: [{ title: 'Consejo ficticio', description: 'Contenido de prueba', category: 'strength' }], credits: { remaining: 7, reset_at: '2027-01-01T00:00:00Z', unlimited: false } }
+          : responseStatus === 429
+            ? { error: 'Cuota agotada', code: 'DAILY_QUOTA_EXHAUSTED', remaining: 7, reset_at: '2027-01-01T00:00:00Z' }
+            : { error: 'internal provider details must not be surfaced' }
       ),
       { status: responseStatus, headers: { 'Content-Type': 'application/json' } }
     );
@@ -75,9 +77,10 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
     assert.equal(componentModule.isRecommendationsPilotEnabled(false, true, 'true', 'https://titantrack-clean.vercel.app', false), false);
 
     const result = await service.getPersonalizedRecommendationsGroq();
-    assert.deepEqual(result, [
-      { title: 'Consejo ficticio', description: 'Contenido de prueba', category: 'strength' },
-    ]);
+    assert.deepEqual(result, {
+      recommendations: [{ title: 'Consejo ficticio', description: 'Contenido de prueba', category: 'strength' }],
+      credits: { remaining: 7, reset_at: '2027-01-01T00:00:00Z', unlimited: false },
+    });
 
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, 'https://aziowzwhizjytzcqfent.supabase.co/functions/v1/groq-recommendations');
@@ -86,7 +89,6 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
       workouts: [],
       profile: {
         displayName: 'Perfil ficticio de prueba',
-        plan: 'free',
         sex: '',
         goal: 'Mejorar la fuerza general',
         level: 'principiante',
@@ -142,12 +144,12 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
     assert.doesNotMatch(component, /consejos personalizados/);
     assert.match(component, /if \(!pilotEnabled \|\| !isLoggedIn \|\| requestInFlightRef\.current\) return/);
     assert.match(component, /requestInFlightRef\.current = true/);
-    assert.match(component, /finally\s*\{\s*requestInFlightRef\.current = false/);
+    assert.match(component, /finally\s*\{[\s\S]*requestInFlightRef\.current = false/);
     assert.ok(
       component.indexOf('if (!window.confirm(') <
         component.indexOf('getPersonalizedRecommendationsGroq();')
     );
-    assert.match(component, /setPilotRecommendations\(recs\)/);
+    assert.match(component, /setPilotRecommendations\(result\.recommendations\)/);
     assert.doesNotMatch(component, /setRecommendations\(recs\)/);
     assert.doesNotMatch(component, /generateRoutineGroq/);
     assert.doesNotMatch(component, /getPersonalizedRecommendationsGroq\(workouts/);
@@ -156,7 +158,7 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
     for (const message of [
       'La sesión no es válida o ha caducado.',
       'El acceso a esta prueba no está permitido.',
-      'La cuota de IA está agotada.',
+      'Has usado tus 8 créditos Free de este mes.',
       'El servicio de IA no está disponible temporalmente.',
       'El proveedor de IA devolvió una respuesta no válida.',
       'La solicitud superó el tiempo de espera.',
@@ -164,6 +166,60 @@ test('Edge recommendations uses the fake-only request and preserves controlled e
     ]) {
       assert.ok(component.includes(message), `Missing controlled UI message: ${message}`);
     }
+  } finally {
+    if (supabaseClient && originalGetSession) {
+      supabaseClient.auth.getSession = originalGetSession;
+    }
+    if (server) await server.close();
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(tempEnvDir, { recursive: true, force: true });
+  }
+});
+
+test('Edge recommendations accepts legacy direct array response format', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = {
+    VITE_SUPABASE_URL: process.env.VITE_SUPABASE_URL,
+    VITE_SUPABASE_ANON_KEY: process.env.VITE_SUPABASE_ANON_KEY,
+  };
+  const tempEnvDir = await mkdtemp(path.join(os.tmpdir(), 'titantrack-vite-test-'));
+  process.env.VITE_SUPABASE_URL = 'https://fake-project.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'offline-fake-anon-key';
+
+  let supabaseClient;
+  let originalGetSession;
+  let server;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify([{ title: 'Consejo legado', description: 'Formato directo', category: 'recovery' }]),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  try {
+    server = await createServer({
+      configFile: false,
+      root,
+      envDir: tempEnvDir,
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+    });
+    ({ supabase: supabaseClient } = await server.ssrLoadModule('/src/lib/supabaseClient.ts'));
+    originalGetSession = supabaseClient.auth.getSession;
+    supabaseClient.auth.getSession = async () => ({
+      data: { session: { access_token: 'offline.fake.access-token' } },
+      error: null,
+    });
+    const service = await server.ssrLoadModule('/services/aiService.edge.ts');
+    const result = await service.getPersonalizedRecommendationsGroq();
+    assert.deepEqual(result, {
+      recommendations: [{ title: 'Consejo legado', description: 'Formato directo', category: 'recovery' }],
+      credits: null,
+    });
   } finally {
     if (supabaseClient && originalGetSession) {
       supabaseClient.auth.getSession = originalGetSession;

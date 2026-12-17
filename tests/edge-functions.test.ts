@@ -11,6 +11,7 @@ import { ClosedRateLimiter, RateLimiterNotConfiguredError } from '../supabase/fu
 import { GroqClientError } from '../supabase/functions/_shared/groq-client.ts';
 import {
   ValidationErrorImpl,
+  validateRecommendationRequest,
   validateRoutineRequest,
   validateRoutineResponse,
 } from '../supabase/functions/_shared/validate.ts';
@@ -76,6 +77,15 @@ const createMockCallGroq = ({
 
   return { mockCallGroq, get callCount() { return state.callCount; }, calls };
 };
+
+class MockMonthlyCredits {
+  async reserve(_userId: string, _reservationId: string, _operation: string, requiresPro = false) {
+    if (requiresPro) return { allowed: false, code: 'PLAN_REQUIRED', remaining: null, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+    return { allowed: true, remaining: 7, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+  }
+  async refund(_reservationId: string) { return { remaining: 7, reset_at: '2027-01-01T00:00:00Z' }; }
+  async confirm(_reservationId: string) {}
+}
 
 class MockRateLimiterAllow {
   async check(_userId: string, _functionName: string) {
@@ -213,11 +223,12 @@ Deno.test('groq-recommendations: sin sesión devuelve 401', async () => {
   const limiter = createRateLimiterSpy();
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: '', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: '', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(false),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: limiter.RateLimiter,
   });
   assertEquals(res.status, 401);
@@ -234,6 +245,7 @@ Deno.test('groq-routine: sin sesión devuelve 401', async () => {
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(false),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: limiter.RateLimiter,
   });
   assertEquals(res.status, 401);
@@ -299,12 +311,13 @@ Deno.test('groq-recommendations: entrada mal formada devuelve 400 antes de cuota
   const limiter = createRateLimiterSpy();
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [{ id: 'w1', date: '2024-01-01', name: 'Pecho', exercises: [{ id: 'e1', name: 'Press', category: 'fuerza', sets: [{ id: 's1', reps: '10', weight: 20 }] }] }],
-    profile: { displayName: '', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: '', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: limiter.RateLimiter,
   });
 
@@ -329,6 +342,7 @@ Deno.test('groq-routine: días inválidos y modo desconocido se rechazan antes d
     const res = await routineHandler(req, {
       validateSession: mockValidateSession(true),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: limiter.RateLimiter,
     });
 
@@ -342,7 +356,7 @@ Deno.test('ambos handlers rechazan cuerpos multibyte mayores de 100.000 bytes', 
   const oversizedText = 'ñ'.repeat(50001);
   const recommendationsBody = {
     workouts: [],
-    profile: { displayName: oversizedText, plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: oversizedText, sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   };
   const routineBody = { daysPerWeek: '3 días', objective: oversizedText, level: 'intermedio' };
 
@@ -360,6 +374,7 @@ Deno.test('ambos handlers rechazan cuerpos multibyte mayores de 100.000 bytes', 
     const res = await handlerFn(req, {
       validateSession: mockValidateSession(true),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: limiter.RateLimiter,
     });
 
@@ -372,7 +387,7 @@ Deno.test('ambos handlers rechazan cuerpos multibyte mayores de 100.000 bytes', 
 Deno.test('groq-recommendations: body válido sin sesión devuelve 401', async () => {
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} }
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} }
   });
   const res = await recommendationsHandler(req);
   assertEquals(res.status, 401);
@@ -403,12 +418,13 @@ Deno.test('groq-recommendations: cuota agotada devuelve 429 y no llama a Groq', 
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterDeny,
   });
 
@@ -430,6 +446,7 @@ Deno.test('groq-routine: cuota agotada devuelve 429 y no llama a Groq', async ()
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterDeny,
   });
 
@@ -452,6 +469,7 @@ Deno.test('groq-routine: pro_plan sigue bloqueado antes de cuota y Groq', async 
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: limiter.RateLimiter,
   });
 
@@ -469,12 +487,13 @@ Deno.test('groq-recommendations: timeout del proveedor devuelve 504', async () =
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -496,6 +515,7 @@ Deno.test('groq-routine: timeout del proveedor devuelve 504', async () => {
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -510,12 +530,13 @@ Deno.test('groq-recommendations: respuesta inválida del proveedor devuelve 502'
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -537,6 +558,7 @@ Deno.test('groq-routine: respuesta inválida del proveedor devuelve 502', async 
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -553,12 +575,13 @@ Deno.test('groq-recommendations: esquema inválido de Groq devuelve 502 controla
   const mock = createMockCallGroq({ validResponse: providerText });
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: '', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: '', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -596,6 +619,7 @@ Deno.test('groq-routine: esquema inválido de Groq devuelve 502 controlado', asy
     const res = await routineHandler(req, {
       validateSession: mockValidateSession(true),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: MockRateLimiterAllow,
     });
 
@@ -616,12 +640,13 @@ Deno.test('Contador: rechazo por sesión ausente no llama a Groq', async () => {
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(false),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -637,6 +662,7 @@ Deno.test('Contador: rechazo por entrada inválida no llama a Groq', async () =>
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -649,12 +675,13 @@ Deno.test('Contador: rechazo por origen no permitido no llama a Groq', async () 
 
   const req = createRequest('POST', 'https://sitio-malicioso.com', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -692,7 +719,6 @@ Deno.test('groq-recommendations: usuario autenticado + entrada válida devuelve 
     ],
     profile: {
       displayName: 'Test',
-      plan: 'free',
       sex: '',
       goal: '',
       level: '',
@@ -706,16 +732,18 @@ Deno.test('groq-recommendations: usuario autenticado + entrada válida devuelve 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
   assertEquals(res.status, 200);
   const body = await res.json();
-  assertEquals(Array.isArray(body), true);
-  assertEquals(body.length, 2);
-  assertEquals(body[0].category, 'strength');
-  assertEquals(body[0].title, 'Fuerza');
-  assertEquals(body[0].description, 'Mejora tu press de banca');
+  assertEquals(Array.isArray(body.data), true);
+  assertEquals(body.data.length, 2);
+  assertEquals(body.data[0].category, 'strength');
+  assertEquals(body.data[0].title, 'Fuerza');
+  assertEquals(body.data[0].description, 'Mejora tu press de banca');
+  assertEquals(body.credits.remaining, 7);
   assertEquals(mock.callCount, 1);
 });
 
@@ -740,23 +768,25 @@ Deno.test('groq-routine: usuario autenticado + entrada válida devuelve 200 y co
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
   assertEquals(res.status, 200);
   const body = await res.json();
-  assertEquals(body.name, 'Rutina prueba');
-  assertEquals(body.description, 'Rutina de prueba');
-  assertEquals(Array.isArray(body.exercises), true);
-  assertEquals(body.exercises.length, 1);
-  assertEquals(typeof body.id, 'string');
-  assertEquals(body.id.length > 0, true);
-  assertEquals(typeof body.exercises[0].id, 'string');
-  assertEquals(body.exercises[0].id.length > 0, true);
-  assertEquals(body.exercises[0].name, 'Press banca');
-  assertEquals(body.exercises[0].sets, 4);
-  assertEquals(body.exercises[0].reps, '6-8');
-  assertEquals(body.exercises[0].restTime, '90s');
+  assertEquals(body.data.name, 'Rutina prueba');
+  assertEquals(body.data.description, 'Rutina de prueba');
+  assertEquals(Array.isArray(body.data.exercises), true);
+  assertEquals(body.data.exercises.length, 1);
+  assertEquals(typeof body.data.id, 'string');
+  assertEquals(body.data.id.length > 0, true);
+  assertEquals(typeof body.data.exercises[0].id, 'string');
+  assertEquals(body.data.exercises[0].id.length > 0, true);
+  assertEquals(body.data.exercises[0].name, 'Press banca');
+  assertEquals(body.data.exercises[0].sets, 4);
+  assertEquals(body.data.exercises[0].reps, '6-8');
+  assertEquals(body.data.exercises[0].restTime, '90s');
+  assertEquals(body.credits.remaining, 7);
   const prompt = mock.calls[0].messages[0].content;
   assertEquals(prompt.includes('UNA sola sesión'), true);
   assertEquals(prompt.includes('Grupos musculares o enfoques seleccionados: Tren superior'), true);
@@ -807,21 +837,22 @@ Deno.test('groq-routine: sesión en español representa todos los grupos y repar
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
   assertEquals(res.status, 200);
   const body = await res.json();
-  assertEquals(body.name, 'Sesión de pecho, espalda y core');
-  assertEquals(body.description.includes('pecho, espalda y zona media'), true);
-  assertEquals(body.exercises.map((exercise: { name: string }) => exercise.name), [
+  assertEquals(body.data.name, 'Sesión de pecho, espalda y core');
+  assertEquals(body.data.description.includes('pecho, espalda y zona media'), true);
+  assertEquals(body.data.exercises.map((exercise: { name: string }) => exercise.name), [
     'Press de banca',
     'Press inclinado con mancuernas',
     'Remo con barra',
     'Jalón al pecho',
     'Plancha abdominal',
   ]);
-  assertEquals(body.exercises.reduce(
+  assertEquals(body.data.exercises.reduce(
     (total: number, exercise: { sets: number }) => total + exercise.sets,
     0,
   ), 20);
@@ -854,6 +885,7 @@ Deno.test('groq-routine: acepta daysPerWeek legado pero no lo usa en prompt bás
   const res = await routineHandler(req, {
     validateSession: mockValidateSession(true),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: MockRateLimiterAllow,
   });
 
@@ -960,12 +992,13 @@ Deno.test('Auth: sesión inválida devuelve 401 sin consumir cuota ni llamar a G
   const limiter = createRateLimiterSpy();
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: '', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: '', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   }, 'token-invalido');
 
   const res = await recommendationsHandler(req, {
     validateSession: mockValidateSession(false),
     callGroq: mock.mockCallGroq,
+    MonthlyCredits: MockMonthlyCredits,
     RateLimiter: limiter.RateLimiter,
   });
 
@@ -1054,7 +1087,7 @@ Deno.test('Piloto: usuario permitido alcanza el flujo siguiente (cuota y Groq)',
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const orig = Deno.env.get('AI_PILOT_USER_IDS');
@@ -1064,6 +1097,7 @@ Deno.test('Piloto: usuario permitido alcanza el flujo siguiente (cuota y Groq)',
     const res = await recommendationsHandler(req, {
       validateSession: async () => ({ userId: '462dd84e-fbba-4181-a03d-2eadc3b0751d', email: 'pilot@test.com' }),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: SpyRateLimiter as any,
     });
 
@@ -1089,7 +1123,7 @@ Deno.test('Piloto: usuario no permitido devuelve 403, no consume cuota y no llam
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const orig = Deno.env.get('AI_PILOT_USER_IDS');
@@ -1099,6 +1133,7 @@ Deno.test('Piloto: usuario no permitido devuelve 403, no consume cuota y no llam
     const res = await recommendationsHandler(req, {
       validateSession: async () => ({ userId: 'usuario-ajeno-no-autorizado', email: 'otro@test.com' }),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: SpyRateLimiter as any,
     });
 
@@ -1139,6 +1174,7 @@ Deno.test('Piloto: groq-routine devuelve 403, no consume cuota y no llama a Groq
     const res = await routineHandler(req, {
       validateSession: async () => ({ userId: 'usuario-no-en-piloto', email: 'otro@test.com' }),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: SpyRateLimiter as any,
     });
 
@@ -1151,7 +1187,7 @@ Deno.test('Piloto: groq-routine devuelve 403, no consume cuota y no llama a Groq
   }
 });
 
-Deno.test('Piloto: inyección de user_id o email en body no permite suplantar acceso (rechazo 403)', async () => {
+Deno.test('Piloto: user_id enviado en body se rechaza antes de comprobar piloto o cuota', async () => {
   const mock = createMockCallGroq({ validResponse: '[]' });
   let rateLimiterCalled = false;
   class SpyRateLimiter {
@@ -1167,7 +1203,7 @@ Deno.test('Piloto: inyección de user_id o email en body no permite suplantar ac
     userId: '462dd84e-fbba-4181-a03d-2eadc3b0751d',
     email: 'pilot@test.com',
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const orig = Deno.env.get('AI_PILOT_USER_IDS');
@@ -1178,11 +1214,12 @@ Deno.test('Piloto: inyección de user_id o email en body no permite suplantar ac
     const res = await recommendationsHandler(req, {
       validateSession: async () => ({ userId: 'atacante-no-autorizado', email: 'attacker@test.com' }),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: SpyRateLimiter as any,
     });
 
-    // Debe ser rechazado porque se valida exclusivamente contra session.userId
-    assertEquals(res.status, 403);
+    // Los identificadores del usuario nunca forman parte del contrato de entrada.
+    assertEquals(res.status, 400);
     assertEquals(rateLimiterCalled, false);
     assertEquals(mock.callCount, 0);
   } finally {
@@ -1191,7 +1228,7 @@ Deno.test('Piloto: inyección de user_id o email en body no permite suplantar ac
   }
 });
 
-Deno.test('Piloto: usuario autorizado en sesión no es bloqueado aunque el body contenga otro identificador', async () => {
+Deno.test('Piloto: usuario_id enviado en body se rechaza antes de consumir cuotas', async () => {
   const mock = createMockCallGroq({
     validResponse: JSON.stringify([{ title: 'Rec', description: 'Desc', category: 'strength' }]),
   });
@@ -1199,7 +1236,7 @@ Deno.test('Piloto: usuario autorizado en sesión no es bloqueado aunque el body 
   const req = createRequest('POST', 'http://localhost:3001', {
     user_id: 'otro-identificador-arbitrario',
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const orig = Deno.env.get('AI_PILOT_USER_IDS');
@@ -1209,15 +1246,115 @@ Deno.test('Piloto: usuario autorizado en sesión no es bloqueado aunque el body 
     const res = await recommendationsHandler(req, {
       validateSession: async () => ({ userId: '462dd84e-fbba-4181-a03d-2eadc3b0751d', email: 'pilot@test.com' }),
       callGroq: mock.mockCallGroq,
+      MonthlyCredits: MockMonthlyCredits,
       RateLimiter: MockRateLimiterAllow,
     });
 
-    assertEquals(res.status, 200);
-    assertEquals(mock.callCount, 1);
+    assertEquals(res.status, 400);
+    assertEquals(mock.callCount, 0);
   } finally {
     if (orig !== undefined) Deno.env.set('AI_PILOT_USER_IDS', orig);
     else Deno.env.delete('AI_PILOT_USER_IDS');
   }
+});
+
+Deno.test('Créditos Free: el 429 mensual incluye código, saldo y renovación', async () => {
+  class ExhaustedMonthlyCredits {
+    async reserve() { return { allowed: false, remaining: 0, resetAt: '2027-01-01T00:00:00Z', unlimited: false }; }
+    async refund() { throw new Error('not expected'); }
+    async confirm() { throw new Error('not expected'); }
+  }
+  const mock = createMockCallGroq({ validResponse: '[]' });
+  const req = createRequest('POST', 'http://localhost:3001', {
+    workouts: [],
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+  });
+  const res = await recommendationsHandler(req, {
+    validateSession: mockValidateSession(true),
+    isPilotUserAllowed: () => true,
+    MonthlyCredits: ExhaustedMonthlyCredits,
+    RateLimiter: MockRateLimiterAllow,
+    callGroq: mock.mockCallGroq,
+  });
+  const body = await res.json();
+  assertEquals(res.status, 429);
+  assertEquals(body.code, 'MONTHLY_CREDITS_EXHAUSTED');
+  assertEquals(body.remaining, 0);
+  assertEquals(body.reset_at, '2027-01-01T00:00:00Z');
+  assertEquals(mock.callCount, 0);
+});
+
+Deno.test('Créditos Free: cuota diaria agotada devuelve el crédito mensual una sola vez', async () => {
+  let refunds = 0;
+  class SpyMonthlyCredits extends MockMonthlyCredits {
+    override async refund() { refunds++; return { remaining: 8, reset_at: '2027-01-01T00:00:00Z' }; }
+  }
+  const mock = createMockCallGroq({ validResponse: '[]' });
+  const req = createRequest('POST', 'http://localhost:3001', {
+    workouts: [],
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+  });
+  const res = await recommendationsHandler(req, {
+    validateSession: mockValidateSession(true),
+    isPilotUserAllowed: () => true,
+    MonthlyCredits: SpyMonthlyCredits,
+    RateLimiter: MockRateLimiterDeny,
+    callGroq: mock.mockCallGroq,
+  });
+  const body = await res.json();
+  assertEquals(res.status, 429);
+  assertEquals(body.code, 'DAILY_QUOTA_EXHAUSTED');
+  assertEquals(body.remaining, 8);
+  assertEquals(typeof body.reset_at, 'string');
+  assertEquals(body.credits.reset_at, '2027-01-01T00:00:00Z');
+  assertEquals(refunds, 1);
+  assertEquals(mock.callCount, 0);
+});
+
+Deno.test('Créditos Free: timeout y respuesta inválida del proveedor reembolsan el saldo mensual', async () => {
+  for (const failure of ['timeout', 'invalid'] as const) {
+    let refunds = 0;
+    let confirms = 0;
+    class SpyMonthlyCredits extends MockMonthlyCredits {
+      override async refund() { refunds++; return { remaining: 8, reset_at: '2027-01-01T00:00:00Z' }; }
+      override async confirm() { confirms++; }
+    }
+    const mock = createMockCallGroq({
+      shouldThrowTimeout: failure === 'timeout',
+      shouldReturnInvalid: failure === 'invalid',
+    });
+    const req = createRequest('POST', 'http://localhost:3001', {
+      workouts: [],
+      profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    });
+    const res = await recommendationsHandler(req, {
+      validateSession: mockValidateSession(true),
+      isPilotUserAllowed: () => true,
+      MonthlyCredits: SpyMonthlyCredits,
+      RateLimiter: MockRateLimiterAllow,
+      callGroq: mock.mockCallGroq,
+    });
+    assertEquals(res.status, failure === 'timeout' ? 504 : 502);
+    assertEquals(refunds, 1);
+    assertEquals(confirms, 0);
+    assertEquals(mock.callCount, 1);
+  }
+});
+
+Deno.test('Validación de Edge: plan y user_id falsificados se rechazan antes del consumo', () => {
+  for (const payload of [
+    { objective: 'Fuerza', level: 'Principiante', focuses: ['full_body'], plan: 'infinity' },
+    { objective: 'Fuerza', level: 'Principiante', focuses: ['full_body'], user_id: 'victim-id' },
+  ]) {
+    let caught = false;
+    try { validateRoutineRequest(payload); } catch (error) { caught = error instanceof ValidationErrorImpl && error.status === 400; }
+    assertEquals(caught, true);
+  }
+  let profilePlanCaught = false;
+  try {
+    validateRecommendationRequest({ workouts: [], profile: { displayName: '', plan: 'infinity', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} } });
+  } catch (error) { profilePlanCaught = error instanceof ValidationErrorImpl && error.status === 400; }
+  assertEquals(profilePlanCaught, true);
 });
 
 
@@ -1226,7 +1363,7 @@ Deno.test('ServerRateLimiter por defecto: falta de configuración en entorno fal
 
   const req = createRequest('POST', 'http://localhost:3001', {
     workouts: [],
-    profile: { displayName: 'test', plan: 'free', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
   });
 
   const origUrl = Deno.env.get('SUPABASE_URL');
@@ -1292,5 +1429,197 @@ Deno.test('ServerRateLimiter por defecto en groq-routine: falta de configuració
     else Deno.env.delete('SUPABASE_SERVICE_ROLE_KEY');
     if (origPilot !== undefined) Deno.env.set('AI_PILOT_USER_IDS', origPilot);
     else Deno.env.delete('AI_PILOT_USER_IDS');
+  }
+});
+
+Deno.test('groq-routine: fallo de refund registra solo reservationId y devuelve la respuesta de error original', async () => {
+  const mock = createMockCallGroq({ shouldThrowTimeout: true });
+  let reservedId = '';
+  class FailingRefundCredits {
+    async reserve(_userId: string, reservationId: string) {
+      reservedId = reservationId;
+      return { allowed: true, remaining: 7, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+    }
+    async refund() {
+      throw new Error('DB refund failure with sensitive detail');
+    }
+    async confirm() {}
+  }
+
+  const logged: unknown[][] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const req = createRequest('POST', 'http://localhost:3001', {
+      daysPerWeek: '3',
+      objective: 'fuerza',
+      level: 'intermedio',
+    });
+    const res = await routineHandler(req, {
+      validateSession: mockValidateSession(true),
+      callGroq: mock.mockCallGroq,
+      RateLimiter: MockRateLimiterAllow,
+      MonthlyCredits: FailingRefundCredits,
+    });
+
+    assertEquals(res.status, 504);
+    const data = await res.json();
+    assertEquals(data.credits, null);
+    assertEquals(logged.length, 1);
+    assertEquals(logged[0].length, 1);
+    assertEquals(logged[0][0], reservedId);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+Deno.test('groq-recommendations: fallo de refund en 429 diario registra solo reservationId y devuelve 429 original', async () => {
+  const mock = createMockCallGroq({ validResponse: '[]' });
+  let reservedId = '';
+  class FailingRefundCredits {
+    async reserve(_userId: string, reservationId: string) {
+      reservedId = reservationId;
+      return { allowed: true, remaining: 7, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+    }
+    async refund() {
+      throw new Error('DB refund failure');
+    }
+    async confirm() {}
+  }
+
+  const logged: unknown[][] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const req = createRequest('POST', 'http://localhost:3001', {
+      workouts: [],
+      profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    });
+    const res = await recommendationsHandler(req, {
+      validateSession: mockValidateSession(true),
+      callGroq: mock.mockCallGroq,
+      RateLimiter: MockRateLimiterDeny,
+      MonthlyCredits: FailingRefundCredits,
+    });
+
+    assertEquals(res.status, 429);
+    const data = await res.json();
+    assertEquals(data.code, 'DAILY_QUOTA_EXHAUSTED');
+    assertEquals(data.remaining, null);
+    assertEquals(data.credits, null);
+    assertEquals(logged.length, 1);
+    assertEquals(logged[0].length, 1);
+    assertEquals(logged[0][0], reservedId);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+Deno.test('groq-routine: fallo de confirm tras éxito de Groq registra reservationId y devuelve 200', async () => {
+  const mock = createMockCallGroq({
+    validResponse: JSON.stringify({
+      name: 'Rutina Confirm Fail',
+      description: 'Desc',
+      exercises: [{ name: 'Sentadilla', sets: 3, reps: '8-10', restTime: '90s' }],
+    }),
+  });
+  let reservedId = '';
+  let refundCalled = false;
+  class FailingConfirmCredits {
+    async reserve(_userId: string, reservationId: string) {
+      reservedId = reservationId;
+      return { allowed: true, remaining: 6, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+    }
+    async refund() {
+      refundCalled = true;
+      return { remaining: 7, reset_at: '2027-01-01T00:00:00Z' };
+    }
+    async confirm() {
+      throw new Error('confirm rpc timeout');
+    }
+  }
+
+  const logged: unknown[][] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const req = createRequest('POST', 'http://localhost:3001', {
+      daysPerWeek: '3',
+      objective: 'fuerza',
+      level: 'intermedio',
+    });
+    const res = await routineHandler(req, {
+      validateSession: mockValidateSession(true),
+      callGroq: mock.mockCallGroq,
+      RateLimiter: MockRateLimiterAllow,
+      MonthlyCredits: FailingConfirmCredits,
+    });
+
+    assertEquals(res.status, 200);
+    assertEquals(refundCalled, false);
+    const body = await res.json();
+    assertEquals(body.data.name, 'Rutina Confirm Fail');
+    assertEquals(body.credits, { remaining: 6, reset_at: '2027-01-01T00:00:00Z', unlimited: false });
+    assertEquals(logged.length, 1);
+    assertEquals(logged[0][0], reservedId);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+Deno.test('groq-recommendations: fallo de confirm tras éxito de Groq registra reservationId y devuelve 200', async () => {
+  const mock = createMockCallGroq({
+    validResponse: JSON.stringify([
+      { title: 'Consejo', description: 'Detalle', category: 'strength' },
+    ]),
+  });
+  let reservedId = '';
+  let refundCalled = false;
+  class FailingConfirmCredits {
+    async reserve(_userId: string, reservationId: string) {
+      reservedId = reservationId;
+      return { allowed: true, remaining: 5, resetAt: '2027-01-01T00:00:00Z', unlimited: false };
+    }
+    async refund() {
+      refundCalled = true;
+      return { remaining: 6, reset_at: '2027-01-01T00:00:00Z' };
+    }
+    async confirm() {
+      throw new Error('confirm rpc timeout');
+    }
+  }
+
+  const logged: unknown[][] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    const req = createRequest('POST', 'http://localhost:3001', {
+      workouts: [],
+      profile: { displayName: 'test', sex: '', goal: '', level: '', preferredStyle: '', equipment: [], limitations: '', measurements: {} },
+    });
+    const res = await recommendationsHandler(req, {
+      validateSession: mockValidateSession(true),
+      callGroq: mock.mockCallGroq,
+      RateLimiter: MockRateLimiterAllow,
+      MonthlyCredits: FailingConfirmCredits,
+    });
+
+    assertEquals(res.status, 200);
+    assertEquals(refundCalled, false);
+    const body = await res.json();
+    assertEquals(body.data.length, 1);
+    assertEquals(body.credits, { remaining: 5, reset_at: '2027-01-01T00:00:00Z', unlimited: false });
+    assertEquals(logged.length, 1);
+    assertEquals(logged[0][0], reservedId);
+  } finally {
+    console.error = origConsoleError;
   }
 });

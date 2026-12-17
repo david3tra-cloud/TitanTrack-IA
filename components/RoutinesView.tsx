@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Routine, RoutineExercise, UserProfile } from '../types';
 import { INITIAL_EXERCISES } from '../constants';
-import { generateRoutineGroq } from '../services/aiService.edge';
+import { EdgeRecommendationsError, generateRoutineGroq, getMonthlyCreditBalance, type MonthlyCreditBalance } from '../services/aiService.edge';
 import {
   ROUTINE_FOCUSES,
   toggleRoutineFocus,
@@ -16,6 +16,7 @@ interface RoutinesViewProps {
   isLoggedIn: boolean;
   isPro: boolean;
   profile: UserProfile;
+  onCreditsChange: (balance: MonthlyCreditBalance) => void;
 }
 
 export function isRoutinePilotEnabled(
@@ -70,7 +71,8 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
   onDeleteRoutine,
   isLoggedIn,
   isPro,
-  profile
+  profile,
+  onCreditsChange
 }) => {
   const [activeTab, setActiveTab] = useState<'list' | 'ai' | 'manual'>('list');
   const [isGeneratingBasic, setIsGeneratingBasic] = useState(false);
@@ -187,6 +189,10 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
       alert('Nombre y al menos un ejercicio requerido');
       return;
     }
+    if (!editingId && !isPro && routines.length >= 3) {
+      alert('Has alcanzado el límite de 3 rutinas guardadas del plan Free. Elimina una para guardar otra.');
+      return;
+    }
 
     const saved = await onSaveRoutine({
       id: editingId || Math.random().toString(36).slice(2, 11),
@@ -249,7 +255,7 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
     setIsGeneratingBasic(true);
     setRoutinePilotError(null);
     try {
-      const newRoutine = await generateRoutineGroq({
+      const generated = await generateRoutineGroq({
         objective: aiObjective,
         level: aiLevel,
         focuses: aiFocuses,
@@ -257,15 +263,26 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
         mode: 'basic',
         sessionMinutes: parsedSessionMinutes,
       });
+      if (generated.credits) {
+        onCreditsChange({ ...generated.credits, limit: generated.credits.unlimited ? null : 8 });
+      }
+      const newRoutine = generated.routine;
 
       setPilotRoutine(newRoutine);
       setPilotRoutineSaved(false);
       setRoutinePilotSuccess(null);
-    } catch {
-      setRoutinePilotError(
-        'No se pudo completar la prueba de rutina. No se guardó ni se reintentó.'
-      );
+    } catch (err) {
+      if (err instanceof EdgeRecommendationsError) {
+        if (!isPro && err.credits?.reset_at) onCreditsChange({ unlimited: false, remaining: err.credits.remaining, reset_at: err.credits.reset_at, limit: 8 });
+        if (err.code === 'MONTHLY_CREDITS_EXHAUSTED' && err.credits?.reset_at) {
+          setRoutinePilotError(`Has usado tus 8 créditos Free de este mes. Se renuevan el ${new Date(err.credits.reset_at).toLocaleDateString('es-ES', { timeZone: 'UTC' })}.`);
+        } else if (err.status === 429) setRoutinePilotError('La cuota diaria antiabuso está agotada. Inténtalo tras la renovación diaria.');
+        else setRoutinePilotError(err.message);
+      } else setRoutinePilotError('No se pudo completar la generación. No se guardó ni se reintentó.');
     } finally {
+      if (!isPro) {
+        try { onCreditsChange(await getMonthlyCreditBalance()); } catch { /* retain response snapshot */ }
+      }
       routinePilotRequestInFlight.current = false;
       setIsGeneratingBasic(false);
     }
@@ -273,6 +290,10 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
 
   const handleSavePilotRoutine = async () => {
     if (!pilotRoutine || pilotRoutineSaved || routineSaveInFlight.current) return;
+    if (!isPro && routines.length >= 3) {
+      setRoutinePilotError('Has alcanzado el límite de 3 rutinas guardadas del plan Free. Elimina una para guardar otra.');
+      return;
+    }
 
     routineSaveInFlight.current = true;
     setIsSavingPilotRoutine(true);
@@ -574,6 +595,7 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {!isPro && <p className="text-xs font-bold text-slate-400" role="status">Rutinas guardadas: {routines.length} de 3{routines.length >= 3 ? ' · Elimina una rutina para guardar otra.' : ''}</p>}
       <div className="flex bg-black/40 p-1.5 rounded-2xl border border-white/10">
         {(['list', 'ai', 'manual'] as const).map(tab => (
           <button

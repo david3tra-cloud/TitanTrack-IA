@@ -35,7 +35,7 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
     return new Response(
       JSON.stringify(
         responseStatus === 200
-          ? {
+          ? { data: {
               id: 'routine-preview-id',
               name: 'Rutina ficticia en español',
               description: 'Vista previa',
@@ -46,7 +46,7 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
                 reps: '8-10',
                 restTime: '60 segundos',
               }],
-            }
+            }, credits: { remaining: 7, reset_at: '2027-01-01T00:00:00Z', unlimited: false } }
           : { error: 'controlled fake error' }
       ),
       { status: responseStatus, headers: { 'Content-Type': 'application/json' } }
@@ -95,6 +95,7 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
     });
 
     assert.deepEqual(result, {
+      routine: {
       id: 'routine-preview-id',
       name: 'Rutina ficticia en español',
       description: 'Vista previa',
@@ -104,7 +105,9 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
         sets: 3,
         reps: '8-10',
         restTime: '60 segundos',
-      }],
+        }],
+      },
+      credits: { remaining: 7, reset_at: '2027-01-01T00:00:00Z', unlimited: false },
     });
     assert.equal(calls.length, 1);
     assert.equal(
@@ -118,7 +121,7 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
     responseStatus = 502;
     await assert.rejects(
       service.generateRoutineGroq(requestParams),
-      /controlled fake error/
+      /No se pudo generar la rutina/
     );
     rejectFetch = true;
     await assert.rejects(
@@ -158,12 +161,12 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
     assert.match(basicHandler, /mode: 'basic'/);
     assert.match(basicHandler, /sessionMinutes: parsedSessionMinutes/);
     assert.match(basicHandler, /routinePilotRequestInFlight\.current = true/);
-    assert.match(basicHandler, /finally\s*\{\s*routinePilotRequestInFlight\.current = false/);
+    assert.match(basicHandler, /finally\s*\{[\s\S]*routinePilotRequestInFlight\.current = false/);
     assert.doesNotMatch(basicHandler, /onSaveRoutine|setActiveTab\('list'\)/);
     assert.match(component, /Vista previa de la rutina generada; no se ha guardado/);
     assert.match(component, /const handleSavePilotRoutine = async/);
     assert.match(component, /setPilotRoutine\(newRoutine\)/);
-    assert.match(component, /No se pudo completar la prueba de rutina/);
+    assert.match(component, /La cuota diaria antiabuso está agotada/);
     assert.match(component, /aria-pressed=\{isSelected\}/);
     assert.match(component, /toggleRoutineFocus\(current, focus\)/);
     assert.match(component, /Puedes elegir varios grupos musculares/);
@@ -174,6 +177,71 @@ test('Edge routine pilot sends all selected groups and keeps the result as a pre
     assert.doesNotMatch(proHandler, /generateRoutineGroq|onSaveRoutine/);
     assert.match(component, /onClick=\{handleAiGeneratePro\}\s+disabled\s+/);
     assert.match(component, /Plan semanal IA no disponible todavía/);
+  } finally {
+    if (supabaseClient && originalGetSession) {
+      supabaseClient.auth.getSession = originalGetSession;
+    }
+    if (server) await server.close();
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(tempEnvDir, { recursive: true, force: true });
+  }
+});
+
+test('Edge routine accepts legacy direct object response format', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = {
+    VITE_SUPABASE_URL: process.env.VITE_SUPABASE_URL,
+    VITE_SUPABASE_ANON_KEY: process.env.VITE_SUPABASE_ANON_KEY,
+  };
+  const tempEnvDir = await mkdtemp(path.join(os.tmpdir(), 'titantrack-vite-test-'));
+  process.env.VITE_SUPABASE_URL = 'https://fake-project.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'offline-fake-anon-key';
+
+  let supabaseClient;
+  let originalGetSession;
+  let server;
+  const legacyRoutine = {
+    id: 'legacy-routine-id',
+    name: 'Rutina legada',
+    description: 'Formato directo',
+    exercises: [{ id: 'ex-1', name: 'Remo', sets: 3, reps: '10', restTime: '60s' }],
+  };
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify(legacyRoutine), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  try {
+    server = await createServer({
+      configFile: false,
+      root,
+      envDir: tempEnvDir,
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+    });
+    ({ supabase: supabaseClient } = await server.ssrLoadModule('/src/lib/supabaseClient.ts'));
+    originalGetSession = supabaseClient.auth.getSession;
+    supabaseClient.auth.getSession = async () => ({
+      data: { session: { access_token: 'offline.fake.access-token' } },
+      error: null,
+    });
+    const service = await server.ssrLoadModule('/services/aiService.edge.ts');
+    const result = await service.generateRoutineGroq({
+      objective: 'Fuerza',
+      level: 'Principiante',
+      focuses: ['back'],
+      mode: 'basic',
+    });
+    assert.deepEqual(result, {
+      routine: legacyRoutine,
+      credits: null,
+    });
   } finally {
     if (supabaseClient && originalGetSession) {
       supabaseClient.auth.getSession = originalGetSession;

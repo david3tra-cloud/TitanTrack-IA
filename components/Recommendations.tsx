@@ -2,9 +2,11 @@ import React, { useRef, useState } from 'react';
 import { Workout, Recommendation, UserProfile } from '../types';
 import {
   EdgeRecommendationsError,
+  getMonthlyCreditBalance,
   getPersonalizedRecommendationsGroq,
 } from '../services/aiService.edge';
 import { isAiPilotEnabled } from '../shared/aiPilot';
+import type { MonthlyCreditBalance } from '../services/aiService.edge';
 
 interface RecommendationsProps {
   workouts: Workout[];
@@ -12,6 +14,7 @@ interface RecommendationsProps {
   isLoggedIn: boolean;
   isPro?: boolean;
   nutritionAppUrl?: string;
+  onCreditsChange: (balance: MonthlyCreditBalance) => void;
 }
 
 export function isRecommendationsPilotEnabled(
@@ -29,7 +32,8 @@ const Recommendations: React.FC<RecommendationsProps> = ({
   profile,
   isLoggedIn,
   isPro = false,
-  nutritionAppUrl
+  nutritionAppUrl,
+  onCreditsChange
 }) => {
   const [recommendations, setRecommendations] = useState<Recommendation[]>([]);
   const [pilotRecommendations, setPilotRecommendations] = useState<Recommendation[] | null>(null);
@@ -55,8 +59,11 @@ const Recommendations: React.FC<RecommendationsProps> = ({
     setError(null);
 
     try {
-      const recs = await getPersonalizedRecommendationsGroq();
-      setPilotRecommendations(recs);
+      const result = await getPersonalizedRecommendationsGroq();
+      if (result.credits) {
+        onCreditsChange({ ...result.credits, limit: result.credits.unlimited ? null : 8 });
+      }
+      setPilotRecommendations(result.recommendations);
     } catch (err) {
       if (err instanceof EdgeRecommendationsError) {
         switch (err.status) {
@@ -67,7 +74,10 @@ const Recommendations: React.FC<RecommendationsProps> = ({
             setError('El acceso a esta prueba no está permitido.');
             break;
           case 429:
-            setError('La cuota de IA está agotada. Inténtalo más tarde.');
+            if (err.credits && !isPro) onCreditsChange({ ...err.credits, unlimited: false, limit: 8, reset_at: err.credits.reset_at || new Date().toISOString() });
+            setError(err.code === 'MONTHLY_CREDITS_EXHAUSTED' && err.credits?.reset_at
+              ? `Has usado tus 8 créditos Free de este mes. Se renuevan el ${new Date(err.credits.reset_at).toLocaleDateString('es-ES', { timeZone: 'UTC' })}.`
+              : 'La cuota diaria antiabuso está agotada. Inténtalo tras la renovación diaria.');
             break;
           case 500:
           case 503:
@@ -84,10 +94,14 @@ const Recommendations: React.FC<RecommendationsProps> = ({
               'No se pudo confirmar el resultado. No se reintentó la solicitud.'
             );
         }
+        if (!isPro && err.credits?.reset_at) onCreditsChange({ unlimited: false, remaining: err.credits.remaining, reset_at: err.credits.reset_at, limit: 8 });
       } else {
         setError('No se pudo completar la prueba. No se reintentó la solicitud.');
       }
     } finally {
+      if (!isPro) {
+        try { onCreditsChange(await getMonthlyCreditBalance()); } catch { /* retain response snapshot */ }
+      }
       requestInFlightRef.current = false;
       setLoading(false);
     }

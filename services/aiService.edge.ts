@@ -31,10 +31,18 @@ async function getAccessToken(): Promise<string> {
   }
 }
 
+export type CreditInfo = {
+  remaining: number | null;
+  reset_at: string | null;
+  unlimited: boolean;
+};
+
 export class EdgeRecommendationsError extends Error {
   constructor(
     public readonly status: number | null,
-    message: string
+    message: string,
+    public readonly code?: string,
+    public readonly credits?: CreditInfo
   ) {
     super(message);
     this.name = 'EdgeRecommendationsError';
@@ -64,7 +72,6 @@ const SYNTHETIC_RECOMMENDATION_REQUEST = {
   workouts: [],
   profile: {
     displayName: 'Perfil ficticio de prueba',
-    plan: 'free',
     sex: '',
     goal: 'Mejorar la fuerza general',
     level: 'principiante',
@@ -79,6 +86,19 @@ const SYNTHETIC_RECOMMENDATION_REQUEST = {
   },
 };
 
+export interface MonthlyCreditBalance {
+  unlimited: boolean;
+  remaining: number | null;
+  limit: number | null;
+  reset_at: string;
+}
+
+export async function getMonthlyCreditBalance(): Promise<MonthlyCreditBalance> {
+  const { data, error } = await supabase.rpc('ai_get_monthly_credit_balance');
+  if (error || !data || typeof data !== 'object') throw new Error('No se pudo cargar el saldo de créditos.');
+  return data as MonthlyCreditBalance;
+}
+
 function isRecommendation(value: unknown): value is Recommendation {
   if (!value || typeof value !== 'object') return false;
   const recommendation = value as Record<string, unknown>;
@@ -91,7 +111,38 @@ function isRecommendation(value: unknown): value is Recommendation {
   );
 }
 
-export async function getPersonalizedRecommendationsGroq(): Promise<Recommendation[]> {
+function isCreditResponse(value: unknown): value is { remaining: number | null; reset_at: string; unlimited: boolean } {
+  if (!value || typeof value !== 'object') return false;
+  const credits = value as Record<string, unknown>;
+  return (
+    (credits.remaining === null || (typeof credits.remaining === 'number' && Number.isInteger(credits.remaining) && credits.remaining >= 0)) &&
+    typeof credits.reset_at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(credits.reset_at) &&
+    typeof credits.unlimited === 'boolean'
+  );
+}
+
+function isRoutine(value: unknown): value is Routine {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const routine = value as Record<string, unknown>;
+  return (
+    typeof routine.id === 'string' &&
+    typeof routine.name === 'string' &&
+    Array.isArray(routine.exercises)
+  );
+}
+
+function extractErrorCredits(body: any): CreditInfo | undefined {
+  if (!body || typeof body !== 'object') return undefined;
+  const source = body.credits && typeof body.credits === 'object' ? body.credits : body.reset_at ? body : null;
+  if (!source) return undefined;
+  return {
+    remaining: typeof source.remaining === 'number' || source.remaining === null ? source.remaining : null,
+    reset_at: typeof source.reset_at === 'string' ? source.reset_at : null,
+    unlimited: typeof source.unlimited === 'boolean' ? source.unlimited : false,
+  };
+}
+
+export async function getPersonalizedRecommendationsGroq(): Promise<{ recommendations: Recommendation[]; credits: { remaining: number | null; reset_at: string; unlimited: boolean } | null }> {
   const accessToken = await getAccessToken();
 
   let response: Response;
@@ -112,7 +163,13 @@ export async function getPersonalizedRecommendationsGroq(): Promise<Recommendati
   }
 
   if (!response.ok) {
-    throw new EdgeRecommendationsError(response.status, 'Error en Edge Function');
+    const body = await response.json().catch(() => null);
+    throw new EdgeRecommendationsError(
+      response.status,
+      response.status === 429 ? (body?.error || 'Cuota agotada') : 'Error en Edge Function',
+      body?.code,
+      extractErrorCredits(body)
+    );
   }
 
   let result: unknown;
@@ -121,13 +178,16 @@ export async function getPersonalizedRecommendationsGroq(): Promise<Recommendati
   } catch {
     throw new EdgeRecommendationsError(502, 'Respuesta no válida de Edge Function');
   }
-  if (!Array.isArray(result) || !result.every(isRecommendation)) {
+  if (Array.isArray(result) && result.every(isRecommendation)) {
+    return { recommendations: result, credits: null };
+  }
+  if (!result || typeof result !== 'object' || !Array.isArray((result as any).data) || !(result as any).data.every(isRecommendation) || !isCreditResponse((result as any).credits)) {
     throw new EdgeRecommendationsError(502, 'Respuesta no válida de Edge Function');
   }
-  return result;
+  return { recommendations: (result as any).data, credits: (result as any).credits };
 }
 
-export async function generateRoutineGroq(params: RoutineGenerationParams): Promise<Routine> {
+export async function generateRoutineGroq(params: RoutineGenerationParams): Promise<{ routine: Routine; credits: { remaining: number | null; reset_at: string; unlimited: boolean } | null }> {
   const accessToken = await getAccessToken();
 
   const response = await fetch(`${FUNCTIONS_BASE}/groq-routine`, {
@@ -141,8 +201,30 @@ export async function generateRoutineGroq(params: RoutineGenerationParams): Prom
 
   if (!response.ok) {
     const err = await response.json().catch(() => null);
-    throw new Error(err?.error || 'No se pudo generar la rutina');
+    throw new EdgeRecommendationsError(
+      response.status,
+      response.status === 429 ? (err?.error || 'Cuota agotada') : 'No se pudo generar la rutina',
+      err?.code,
+      extractErrorCredits(err)
+    );
   }
 
-  return response.json();
+  let result: unknown;
+  try {
+    result = await response.json();
+  } catch {
+    throw new EdgeRecommendationsError(502, 'Respuesta no válida de Edge Function');
+  }
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    if ('data' in result) {
+      if (!isRoutine((result as any).data) || !isCreditResponse((result as any).credits)) {
+        throw new EdgeRecommendationsError(502, 'Respuesta no válida de Edge Function');
+      }
+      return { routine: (result as any).data as Routine, credits: (result as any).credits };
+    }
+    if (isRoutine(result)) {
+      return { routine: result, credits: null };
+    }
+  }
+  throw new EdgeRecommendationsError(502, 'Respuesta no válida de Edge Function');
 }
