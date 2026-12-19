@@ -17,6 +17,7 @@ import {
   type ValidatedRoutineRequest,
 } from '../_shared/validate.ts';
 import { ROUTINE_FOCUSES } from '../../../shared/routine.ts';
+import { MonthlyCreditService, MonthlyCreditServiceNotConfiguredError, newReservationId } from '../_shared/monthly-credits.ts';
 
 const ALLOWED_ORIGINS: Record<string, string> = {
   'http://localhost:3001': 'http://localhost:3001',
@@ -32,11 +33,8 @@ type HandlerDeps = {
   callGroq?: typeof callGroq;
   RateLimiter?: new () => { check(userId: string, functionName: string): Promise<{ allowed: boolean; remaining: number; resetAt: Date }> };
   isPilotUserAllowed?: typeof isPilotUserAllowed;
+  MonthlyCredits?: new () => any;
 };
-
-// Operaciones premium bloqueadas hasta que exista autorización de servidor verificada.
-// No se confía en plan ni mode enviados por el cliente.
-const PREMIUM_OPERATIONS_BLOCKED = true;
 
 function buildPrompt(req: ValidatedRoutineRequest): string {
   const outputFormat = `Devuelve SOLO un JSON con estas claves exactas:
@@ -81,12 +79,43 @@ Incluye únicamente ejercicios reales en la lista "exercises". No añadas encabe
 ${outputFormat}`;
 }
 
+type CreditSnapshot = {
+  remaining: number | null;
+  reset_at: string | null;
+  unlimited: boolean;
+};
+
+function toCreditsPayload(
+  creditState: { remaining: number | null; reset_at: string | null; unlimited?: boolean } | null,
+  unlimited: boolean
+): CreditSnapshot | null {
+  if (!creditState) return null;
+  return {
+    remaining: creditState.remaining ?? null,
+    reset_at: creditState.reset_at ?? null,
+    unlimited: typeof creditState.unlimited === 'boolean' ? creditState.unlimited : unlimited,
+  };
+}
+
+async function safeRefund(
+  monthlyCredits: { refund(reservationId: string): Promise<{ remaining: number | null; reset_at: string | null; unlimited?: boolean }> },
+  reservationId: string
+): Promise<{ remaining: number | null; reset_at: string | null; unlimited?: boolean } | null> {
+  try {
+    return await monthlyCredits.refund(reservationId);
+  } catch {
+    console.error(reservationId);
+    return null;
+  }
+}
+
 function errorResponse(
   message: string,
   status: number,
-  origin: string | null
+  origin: string | null,
+  details: Record<string, unknown> = {}
 ): Response {
-  return new Response(JSON.stringify({ error: message }), {
+  return new Response(JSON.stringify({ error: message, ...details }), {
     status,
     headers: {
       'Content-Type': 'application/json',
@@ -134,17 +163,6 @@ export async function handler(
     return errorResponse('Error interno', 500, origin);
   }
 
-  // Bloqueo explícito de operaciones premium (plan semanal / pro_plan)
-  // sin autorización de servidor verificada. No se confía en plan ni mode
-  // enviados por el cliente.
-  if (PREMIUM_OPERATIONS_BLOCKED && requestData.mode === 'pro_plan') {
-    return errorResponse(
-      'Operación premium no autorizada: se requiere autorización de servidor verificada',
-      403,
-      origin
-    );
-  }
-
   const validateSessionFn = deps.validateSession ?? validateSession;
   const session = await validateSessionFn(req);
   if (!session) {
@@ -157,7 +175,25 @@ export async function handler(
     return errorResponse('Acceso denegado: usuario no incluido en el piloto de IA', 403, origin);
   }
 
-  // Rate limiter real de servidor (service_role) con inyección para pruebas
+  const MonthlyCreditsClass = deps.MonthlyCredits ?? MonthlyCreditService;
+  const reservationId = newReservationId();
+  let credits;
+  const monthlyCredits = (() => { try { return new MonthlyCreditsClass(); } catch { return null; } })();
+  if (!monthlyCredits) return errorResponse('Servicio de IA no disponible temporalmente', 503, origin);
+  try {
+    credits = await monthlyCredits.reserve(session.userId, reservationId, 'routine', requestData.mode === 'pro_plan');
+  } catch (err) {
+    if (err instanceof MonthlyCreditServiceNotConfiguredError) return errorResponse('Servicio de IA no disponible temporalmente', 503, origin);
+    return errorResponse('Error interno', 500, origin);
+  }
+  if (!credits.allowed) {
+    if (credits.code === 'PLAN_REQUIRED') return errorResponse('La operación requiere un plan Pro.', 403, origin);
+    const creditPayload = { remaining: credits.remaining, reset_at: credits.resetAt, unlimited: credits.unlimited };
+    return errorResponse(`Has usado tus 8 créditos Free de este mes. Se renuevan el ${credits.resetAt.slice(0, 10)}.`, 429, origin, {
+      code: 'MONTHLY_CREDITS_EXHAUSTED', remaining: credits.remaining, reset_at: credits.resetAt, credits: creditPayload,
+    });
+  }
+  // La cuota diaria es antiabuso y no se reembolsa.
   const RateLimiterClass = deps.RateLimiter ?? ServerRateLimiter;
   let limitResult;
   try {
@@ -165,21 +201,36 @@ export async function handler(
     limitResult = await rateLimiter.check(session.userId, 'groq-routine');
   } catch (err) {
     if (err instanceof RateLimiterNotConfiguredError) {
-      return errorResponse('Servicio de IA no disponible temporalmente', 503, origin);
+      const refunded = await safeRefund(monthlyCredits, reservationId);
+      return errorResponse('Servicio de IA no disponible temporalmente', 503, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
     }
-    return errorResponse('Error interno', 500, origin);
+    const refunded = await safeRefund(monthlyCredits, reservationId);
+    return errorResponse('Error interno', 500, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
   }
 
   if (!limitResult.allowed) {
-    return errorResponse('Cuota de IA agotada', 429, origin);
+    const refunded = await safeRefund(monthlyCredits, reservationId);
+    const creditPayload = toCreditsPayload(refunded, credits.unlimited);
+    return errorResponse('Cuota diaria de IA agotada', 429, origin, {
+      code: 'DAILY_QUOTA_EXHAUSTED',
+      remaining: creditPayload?.remaining ?? null,
+      reset_at: limitResult.resetAt.toISOString(),
+      credits: creditPayload,
+    });
   }
 
   const callGroqFn = deps.callGroq ?? callGroq;
+  let routine: {
+    id: string;
+    name: string;
+    description: string;
+    exercises: Array<{ id: string; name: string; sets: number; reps: string; restTime: string }>;
+  };
   try {
     const prompt = buildPrompt(requestData);
     const content = await callGroqFn([{ role: 'user', content: prompt }]);
     const validatedRoutine = validateRoutineResponse(content);
-    const routine = {
+    routine = {
       id: Math.random().toString(36).slice(2, 11),
       name: validatedRoutine.name,
       description: validatedRoutine.description,
@@ -188,23 +239,38 @@ export async function handler(
         ...exercise,
       })),
     };
+  } catch (err) {
+    if (err instanceof GroqClientError) {
+      const refunded = await safeRefund(monthlyCredits, reservationId);
+      return errorResponse(err.info.message, err.info.status, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
+    }
+    if (err instanceof ValidationErrorImpl && err.status === 502) {
+      const refunded = await safeRefund(monthlyCredits, reservationId);
+      return errorResponse('Respuesta inesperada del proveedor de IA', 502, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
+    }
+    const refunded = await safeRefund(monthlyCredits, reservationId);
+    return errorResponse('Error interno', 500, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
+  }
 
-    return new Response(JSON.stringify(routine), {
+  try {
+    await monthlyCredits.confirm(reservationId);
+  } catch (err) {
+    console.error(reservationId, err);
+  }
+
+  return new Response(
+    JSON.stringify({
+      data: routine,
+      credits: { remaining: credits.remaining, reset_at: credits.resetAt, unlimited: credits.unlimited },
+    }),
+    {
       status: 200,
       headers: {
         'Content-Type': 'application/json',
         'Access-Control-Allow-Origin': ALLOWED_ORIGINS[origin!],
       },
-    });
-  } catch (err) {
-    if (err instanceof GroqClientError) {
-      return errorResponse(err.info.message, err.info.status, origin);
     }
-    if (err instanceof ValidationErrorImpl && err.status === 502) {
-      return errorResponse('Respuesta inesperada del proveedor de IA', 502, origin);
-    }
-    return errorResponse('Error interno', 500, origin);
-  }
+  );
 }
 
 if (import.meta.main) {

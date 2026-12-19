@@ -141,7 +141,6 @@ export interface ValidatedWorkout {
 
 export interface ValidatedProfile {
   displayName: string;
-  plan: string;
   sex: string;
   goal: string;
   level: string;
@@ -193,6 +192,9 @@ export function validateRecommendationRequest(body: unknown): ValidatedRecommend
     throw new ValidationErrorImpl('Cuerpo inválido', 400, 'invalid_input');
   }
   const raw = body as Record<string, unknown>;
+  if ('plan' in raw || 'user_id' in raw || 'userId' in raw) {
+    throw new ValidationErrorImpl('No se admite plan ni identificador de usuario en la petición', 400, 'invalid_input');
+  }
   if (!Array.isArray(raw.workouts)) {
     throw new ValidationErrorImpl('workouts inválido', 400, 'invalid_input');
   }
@@ -244,6 +246,9 @@ export function validateRecommendationRequest(body: unknown): ValidatedRecommend
     throw new ValidationErrorImpl('Perfil inválido', 400, 'invalid_input');
   }
   const prof = raw.profile as Record<string, unknown>;
+  if ('plan' in prof || 'user_id' in prof || 'userId' in prof) {
+    throw new ValidationErrorImpl('No se admite plan ni identificador de usuario en el perfil enviado', 400, 'invalid_input');
+  }
   if (
     !prof.measurements ||
     typeof prof.measurements !== 'object' ||
@@ -253,7 +258,6 @@ export function validateRecommendationRequest(body: unknown): ValidatedRecommend
   }
   const profile: ValidatedProfile = {
     displayName: validateString(prof.displayName, 'profile.displayName'),
-    plan: requireString(prof.plan, 'profile.plan'),
     sex: validateString(prof.sex, 'profile.sex'),
     goal: validateString(prof.goal, 'profile.goal'),
     level: validateString(prof.level, 'profile.level'),
@@ -274,6 +278,9 @@ export function validateRoutineRequest(body: unknown): ValidatedRoutineRequest {
     throw new ValidationErrorImpl('Cuerpo inválido', 400, 'invalid_input');
   }
   const raw = body as Record<string, unknown>;
+  if ('plan' in raw || 'user_id' in raw || 'userId' in raw) {
+    throw new ValidationErrorImpl('No se admite plan ni identificador de usuario en la petición', 400, 'invalid_input');
+  }
   let mode: 'basic' | 'pro_plan' = 'basic';
   if (raw.mode !== undefined) {
     if (typeof raw.mode !== 'string' || !VALID_MODES.includes(raw.mode)) {

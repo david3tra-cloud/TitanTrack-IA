@@ -16,6 +16,8 @@ import RoutinesView from './components/RoutinesView';
 import WeightTracker from './components/WeightTracker';
 import ExerciseLibrary from './components/ExerciseLibrary';
 import UserProfileView from './components/UserProfileView';
+import AiCreditsBalance from './components/AiCreditsBalance';
+import { getMonthlyCreditBalance, type MonthlyCreditBalance } from './services/aiService.edge';
 import { supabase } from './src/lib/supabaseClient';
 import {
   canSaveWorkoutDraft,
@@ -115,6 +117,7 @@ const App: React.FC = () => {
   const [routines, setRoutines] = useState<Routine[]>([]);
   const [weightRecords, setWeightRecords] = useState<WeightRecord[]>([]);
   const [userProfile, setUserProfile] = useState<UserProfile>(defaultUserProfile);
+  const [aiCreditBalance, setAiCreditBalance] = useState<MonthlyCreditBalance | null>(null);
 
   const [showLogger, setShowLogger] = useState(false);
   const [isFabMenuOpen, setIsFabMenuOpen] = useState(false);
@@ -146,7 +149,18 @@ const App: React.FC = () => {
     setWeightRecords([]);
     setWorkouts([]);
     setRoutines([]);
+    setAiCreditBalance(null);
   };
+
+  const refreshAiCreditBalance = async () => {
+    if (!authUser?.id) { setAiCreditBalance(null); return; }
+    try { setAiCreditBalance(await getMonthlyCreditBalance()); }
+    catch { setAiCreditBalance(null); }
+  };
+
+  useEffect(() => {
+    if (authUser?.id) void refreshAiCreditBalance();
+  }, [authUser?.id, currentView]);
 
   const loadProfile = async (
     userId: string,
@@ -564,6 +578,7 @@ const App: React.FC = () => {
     };
 
     const exists = routines.find(r => r.id === routineId);
+    if (!exists && !isPro && routines.length >= 3) return false;
 
     if (exists) {
       const { error } = await supabase
@@ -855,13 +870,17 @@ const App: React.FC = () => {
           )}
 
           {currentView === View.RECS && (
+            <>
+            <AiCreditsBalance balance={aiCreditBalance} isPro={isPro} />
             <Recommendations
               workouts={workouts}
               profile={userProfile}
               isLoggedIn={isLoggedIn}
               isPro={isPro}
+              onCreditsChange={setAiCreditBalance}
               nutritionAppUrl={isInfinity ? 'https://fit-menu-ai.vercel.app/' : undefined}
             />
+            </>
           )}
 
           {currentView === View.WEIGHT && (
@@ -875,6 +894,8 @@ const App: React.FC = () => {
           {currentView === View.EXERCISES && <ExerciseLibrary />}
 
           {currentView === View.ROUTINES && (
+            <>
+            <AiCreditsBalance balance={aiCreditBalance} isPro={isPro} />
             <RoutinesView
               routines={routines}
               onSaveRoutine={saveRoutine}
@@ -882,7 +903,9 @@ const App: React.FC = () => {
               isLoggedIn={isLoggedIn}
               isPro={isPro}
               profile={userProfile}
+              onCreditsChange={setAiCreditBalance}
             />
+            </>
           )}
 
           {currentView === View.LOG && (
