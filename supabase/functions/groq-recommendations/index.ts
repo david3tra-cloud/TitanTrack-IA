@@ -57,6 +57,12 @@ Devuelve SOLO un JSON con este formato exacto:
   }
 ]
 
+Reglas:
+- Devuelve entre 3 y 5 recomendaciones, en español.
+- "title": máximo 80 caracteres. "description": máximo 250 caracteres.
+- "category": exactamente uno de strength, recovery, nutrition, technique.
+- Responde solo con el JSON, sin texto antes ni después y sin bloques de código.
+
 Perfil:
 ${JSON.stringify(profile)}
 
@@ -209,7 +215,7 @@ export async function handler(
   let recommendations: ReturnType<typeof validateRecommendationsResponse>;
   try {
     const prompt = buildPrompt(requestData);
-    const content = await callGroqFn([{ role: 'user', content: prompt }]);
+    const content = await callGroqFn([{ role: 'user', content: prompt }], { maxTokens: 4000 });
     recommendations = validateRecommendationsResponse(content);
   } catch (err) {
     if (err instanceof GroqClientError) {
@@ -217,6 +223,7 @@ export async function handler(
       return errorResponse(err.info.message, err.info.status, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
     }
     if (err instanceof ValidationErrorImpl && err.status === 502) {
+      console.error('groq-recommendations: respuesta no válida', err instanceof Error ? err.message : 'desconocido');
       const refunded = await safeRefund(monthlyCredits, reservationId);
       return errorResponse('Respuesta inesperada del proveedor de IA', 502, origin, { credits: toCreditsPayload(refunded, credits.unlimited) });
     }

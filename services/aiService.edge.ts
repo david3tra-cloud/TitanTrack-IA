@@ -2,14 +2,12 @@
 
 /**
  * services/aiService.edge.ts
- * Cliente de Edge Functions de Supabase. Recomendaciones usa un payload
- * ficticio y explícito durante el piloto local.
- *
- * La generación de recomendaciones y rutinas usa Edge Functions.
+ * Cliente de Edge Functions de Supabase para recomendaciones con perfil e
+ * historial reales y generación de rutinas.
  */
 
 import { supabase } from '../src/lib/supabaseClient';
-import type { Recommendation, Routine } from '../types';
+import type { Recommendation, Routine, UserProfile, Workout } from '../types';
 import type { RoutineFocus } from '../shared/routine';
 
 const FUNCTIONS_BASE =
@@ -68,23 +66,101 @@ type RoutineGenerationParams =
       focus?: RoutineFocus;
     });
 
-const SYNTHETIC_RECOMMENDATION_REQUEST = {
-  workouts: [],
-  profile: {
-    displayName: 'Perfil ficticio de prueba',
-    sex: '',
-    goal: 'Mejorar la fuerza general',
-    level: 'principiante',
-    weightKg: null,
-    heightCm: null,
-    trainingDaysPerWeek: 3,
-    sessionMinutes: 45,
-    preferredStyle: 'Entrenamiento general',
-    equipment: ['Mancuernas'],
-    limitations: 'Perfil sintético sin información de una persona real',
-    measurements: {},
-  },
-};
+const MAX_RECOMMENDATION_WORKOUTS = 10;
+const MAX_EXERCISES_PER_WORKOUT = 30;
+const MAX_SETS_PER_EXERCISE = 20;
+const MAX_TEXT_LENGTH = 500;
+
+function sanitizeText(value: unknown, fallback: string, maxLen = MAX_TEXT_LENGTH): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim().slice(0, maxLen);
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+function sanitizeOptionalText(value: unknown, maxLen = MAX_TEXT_LENGTH): string {
+  return typeof value === 'string' ? value.trim().slice(0, maxLen) : '';
+}
+
+function sanitizeOptionalNumber(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
+function parseWorkoutTimestamp(date: string): number {
+  const timestamp = Date.parse(date);
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+/**
+ * Construye y sanea el payload de recomendaciones cumpliendo los límites de
+ * `validateRecommendationRequest` sin incluir datos de cuenta o plan.
+ */
+export function buildRecommendationRequest(workouts: Workout[], profile: UserProfile) {
+  const recentWorkouts = [...(Array.isArray(workouts) ? workouts : [])]
+    .sort((a, b) => parseWorkoutTimestamp(a.date) - parseWorkoutTimestamp(b.date))
+    .slice(-MAX_RECOMMENDATION_WORKOUTS)
+    .map((workout) => ({
+      id: sanitizeText(workout.id, 'Entrenamiento'),
+      date: sanitizeText(workout.date, 'sin fecha'),
+      name: sanitizeText(workout.name, 'Entrenamiento'),
+      exercises: (Array.isArray(workout.exercises) ? workout.exercises : [])
+        .slice(0, MAX_EXERCISES_PER_WORKOUT)
+        .map((exercise) => ({
+          id: sanitizeText(exercise.id, 'Ejercicio'),
+          name: sanitizeText(exercise.name, 'Ejercicio'),
+          category: sanitizeText(exercise.category, 'general'),
+          sets: (Array.isArray(exercise.sets) ? exercise.sets : [])
+            .filter((set) => typeof set.reps === 'number' && Number.isFinite(set.reps) && set.reps >= 1 && set.reps <= 1000)
+            .slice(0, MAX_SETS_PER_EXERCISE)
+            .map((set) => {
+              const sanitizedSet: { id: string; reps: number; weight: number; completed?: boolean } = {
+                id: sanitizeText(set.id, 'serie'),
+                reps: set.reps,
+                weight:
+                  typeof set.weight === 'number' && Number.isFinite(set.weight)
+                    ? Math.min(1000, Math.max(0, set.weight))
+                    : 0,
+              };
+              if (typeof set.completed === 'boolean') {
+                sanitizedSet.completed = set.completed;
+              }
+              return sanitizedSet;
+            }),
+        })),
+    }));
+
+  const equipment = Array.isArray(profile?.equipment)
+    ? profile.equipment
+        .map((item) => (typeof item === 'string' ? item.trim().slice(0, 100) : ''))
+        .filter((item) => item.length > 0)
+        .slice(0, 20)
+    : [];
+
+  const measurements =
+    profile?.measurements && typeof profile.measurements === 'object' && !Array.isArray(profile.measurements)
+      ? { ...profile.measurements }
+      : {};
+
+  return {
+    workouts: recentWorkouts,
+    profile: {
+      displayName: '',
+      sex: sanitizeOptionalText(profile?.sex),
+      goal: sanitizeOptionalText(profile?.goal),
+      level: sanitizeOptionalText(profile?.level),
+      weightKg: sanitizeOptionalNumber(profile?.weightKg, 0, 500),
+      heightCm: sanitizeOptionalNumber(profile?.heightCm, 0, 300),
+      trainingDaysPerWeek: sanitizeOptionalNumber(profile?.trainingDaysPerWeek, 1, 7),
+      sessionMinutes: sanitizeOptionalNumber(profile?.sessionMinutes, 1, 480),
+      preferredStyle: sanitizeOptionalText(profile?.preferredStyle),
+      equipment,
+      limitations: sanitizeOptionalText(profile?.limitations),
+      measurements,
+    },
+  };
+}
 
 export interface MonthlyCreditBalance {
   unlimited: boolean;
@@ -142,7 +218,10 @@ function extractErrorCredits(body: any): CreditInfo | undefined {
   };
 }
 
-export async function getPersonalizedRecommendationsGroq(): Promise<{ recommendations: Recommendation[]; credits: { remaining: number | null; reset_at: string; unlimited: boolean } | null }> {
+export async function getPersonalizedRecommendationsGroq(
+  workouts: Workout[],
+  profile: UserProfile
+): Promise<{ recommendations: Recommendation[]; credits: { remaining: number | null; reset_at: string; unlimited: boolean } | null }> {
   const accessToken = await getAccessToken();
 
   let response: Response;
@@ -153,7 +232,7 @@ export async function getPersonalizedRecommendationsGroq(): Promise<{ recommenda
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
-      body: JSON.stringify(SYNTHETIC_RECOMMENDATION_REQUEST),
+      body: JSON.stringify(buildRecommendationRequest(workouts, profile)),
     });
   } catch {
     throw new EdgeRecommendationsError(
