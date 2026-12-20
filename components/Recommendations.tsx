@@ -51,7 +51,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
   const fetchRecommendations = async () => {
     if (!pilotEnabled || !isLoggedIn || requestInFlightRef.current) return;
     if (!window.confirm(
-      'Esta prueba usa un perfil ficticio y no analiza tu historial ni tu perfil real. Puede consumir cuota y contactar con el servicio de IA. ¿Deseas continuar?'
+      'Se enviarán tu perfil y tus últimos entrenamientos al servicio de IA para generar recomendaciones. Consume 1 crédito. ¿Continuar?'
     )) return;
 
     requestInFlightRef.current = true;
@@ -59,7 +59,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
     setError(null);
 
     try {
-      const result = await getPersonalizedRecommendationsGroq();
+      const result = await getPersonalizedRecommendationsGroq(workouts, profile);
       if (result.credits) {
         onCreditsChange({ ...result.credits, limit: result.credits.unlimited ? null : 8 });
       }
@@ -160,7 +160,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
             </h2>
 
             <p className="text-slate-300 mt-3 max-w-2xl text-sm md:text-base">
-              Esta prueba usa datos sintéticos y no analiza tu historial ni tu perfil real.
+              Recomendaciones basadas en tu perfil y tus últimos entrenamientos.
             </p>
           </div>
 
@@ -173,14 +173,9 @@ const Recommendations: React.FC<RecommendationsProps> = ({
                 : 'bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 text-white'
             }`}
           >
-            {loading ? 'PROBANDO IA...' : 'Probar IA con datos ficticios'}
+            {loading ? 'GENERANDO...' : 'Generar recomendaciones'}
           </button>
         </div>
-        {pilotEnabled && (
-          <p className="relative mt-5 text-amber-200 text-sm" role="note">
-            Esta prueba usa únicamente datos sintéticos. No analiza tu perfil ni tu historial real y puede consumir cuota de IA.
-          </p>
-        )}
         {!isLoggedIn && (
           <p className="relative mt-5 text-amber-300 text-sm" role="status">
             Inicia sesión para usar la prueba de recomendaciones.
@@ -188,7 +183,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
         )}
         {isLoggedIn && !pilotEnabled && (
           <p className="relative mt-5 text-amber-300 text-sm" role="status">
-            La generación de recomendaciones está desactivada. Requiere activación explícita y un origen de desarrollo local o el dominio de producción autorizado.
+            La generación con IA no está disponible en este momento.
           </p>
         )}
       </div>
@@ -197,7 +192,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
       {workouts.length === 0 && (
         <div className="bg-black/40 p-12 rounded-[32px] border border-white/10 text-center">
           <p className="text-slate-400 text-lg">
-            La prueba de recomendaciones usa datos sintéticos y no depende de tus entrenamientos registrados.
+            Registra entrenamientos para obtener recomendaciones más precisas.
           </p>
         </div>
       )}
@@ -220,7 +215,7 @@ const Recommendations: React.FC<RecommendationsProps> = ({
       {pilotRecommendations !== null && (
         <section aria-live="polite">
           <h3 className="text-cyan-300 font-bold uppercase tracking-wider mb-4">
-            Resultado de prueba con datos ficticios
+            Tus recomendaciones
           </h3>
           {pilotRecommendations.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

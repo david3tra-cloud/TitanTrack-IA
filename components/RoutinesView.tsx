@@ -8,6 +8,7 @@ import {
   type RoutineFocus
 } from '../shared/routine';
 import { isAiPilotEnabled } from '../shared/aiPilot';
+import { parseRoutineCsv, ROUTINE_CSV_TEMPLATE } from '../shared/routineCsv';
 
 interface RoutinesViewProps {
   routines: Routine[];
@@ -104,6 +105,9 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
   const [manualDesc, setManualDesc] = useState('');
   const [manualExercises, setManualExercises] = useState<RoutineExercise[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [csvErrors, setCsvErrors] = useState<string[]>([]);
+  const [csvSuccess, setCsvSuccess] = useState<string | null>(null);
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!touchedAiFields.current.has('objective')) {
@@ -164,6 +168,8 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
       setManualExercises([]);
       setEditingId(null);
     }
+    setCsvErrors([]);
+    setCsvSuccess(null);
     setActiveTab('manual');
   };
 
@@ -211,6 +217,64 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
     setManualDesc('');
     setManualExercises([]);
     setEditingId(null);
+    setCsvErrors([]);
+    setCsvSuccess(null);
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    const blob = new Blob([ROUTINE_CSV_TEMPLATE], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'plantilla-rutina.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportCsv = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setCsvErrors([]);
+    setCsvSuccess(null);
+
+    if (!isPro && routines.length >= 3) {
+      setCsvErrors([
+        'Has alcanzado el límite de 3 rutinas guardadas del plan Free. Elimina una para guardar otra.',
+      ]);
+      return;
+    }
+
+    if (file.size > 100 * 1024) {
+      setCsvErrors(['El archivo supera el tamaño máximo de 100 KB.']);
+      return;
+    }
+
+    const text = await file.text();
+    const result = parseRoutineCsv(text);
+    if (result.errors.length > 0) {
+      setCsvErrors(result.errors);
+      return;
+    }
+
+    const baseName = file.name.replace(/\.[^/.]+$/, '').trim().slice(0, 100);
+    setManualName(baseName || 'Rutina importada');
+    setManualDesc('');
+    setManualExercises(
+      result.exercises.map(ex => ({
+        id: Math.random().toString(36).slice(2, 11),
+        name: ex.name,
+        sets: ex.sets,
+        reps: ex.reps,
+        restTime: ex.restTime,
+      }))
+    );
+    setEditingId(null);
+    setActiveTab('manual');
+    setCsvSuccess(`${result.exercises.length} ejercicios importados. Revisa y guarda.`);
   };
 
   const getPlanDayCount = (routine: Routine) => {
@@ -954,6 +1018,53 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
 
       {activeTab === 'manual' && (
         <div className="bg-black/40 p-8 rounded-[48px] border border-white/10 space-y-8">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={handleDownloadCsvTemplate}
+                className="px-4 py-2.5 rounded-xl border border-white/15 bg-white/5 text-slate-200 hover:border-cyan-500/40 hover:text-cyan-300 transition-all text-[10px] font-black uppercase tracking-[0.2em]"
+              >
+                Descargar plantilla CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => csvInputRef.current?.click()}
+                className="px-4 py-2.5 rounded-xl border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 transition-all text-[10px] font-black uppercase tracking-[0.2em]"
+              >
+                Importar CSV
+              </button>
+              <input
+                ref={csvInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                onChange={handleImportCsv}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {csvErrors.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-red-500/40 bg-red-500/10 p-4 text-xs text-red-300 space-y-1"
+            >
+              {csvErrors.slice(0, 5).map((err, idx) => (
+                <p key={idx}>{err}</p>
+              ))}
+              {csvErrors.length > 5 && <p>y {csvErrors.length - 5} más</p>}
+            </div>
+          )}
+
+          {csvSuccess && (
+            <p
+              role="status"
+              className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-xs font-bold text-emerald-300"
+            >
+              {csvSuccess}
+            </p>
+          )}
+
           <div className="space-y-4">
             <input
               type="text"
@@ -986,6 +1097,9 @@ const RoutinesView: React.FC<RoutinesViewProps> = ({
                     onChange={e => updateManualExercise(ex.id, 'name', e.target.value)}
                     className="flex-1 bg-black border border-white/10 rounded-xl p-3 text-white text-xs font-black italic uppercase outline-none"
                   >
+                    {ex.name && !INITIAL_EXERCISES.includes(ex.name) && (
+                      <option value={ex.name}>{ex.name}</option>
+                    )}
                     {INITIAL_EXERCISES.map(name => (
                       <option key={name} value={name}>
                         {name}
